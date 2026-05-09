@@ -1,5 +1,7 @@
 #include <Arduino_GFX_Library.h>
 #include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
 
 // --- 色の定義 ---
 #define RED     0xF800
@@ -17,11 +19,28 @@
 #define LCD_BL   2
 #define LCD_MISO 9
 
+// --- BLE UUID 定義 ---
+#define SERVICE_UUID        "19B10000-E8F2-537E-4F6C-D104768A1214"
+#define CONTROL_CHAR_UUID   "19B10001-E8F2-537E-4F6C-D104768A1214"
+#define DATA_CHAR_UUID      "19B10002-E8F2-537E-4F6C-D104768A1214"
+
 // --- データバス設定 ---
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, LCD_MISO);
 
 // --- ディスプレイ設定 ---
 Arduino_GFX *gfx = new Arduino_GC9D01(bus, LCD_RST, 0 /* rotation */, false /* IPS */);
+
+// --- BLE接続コールバック ---
+class MyServerCallbacks : public BLEServerCallbacks {
+    void onConnect(BLEServer *pServer) override {
+        Serial.println("Device connected");
+    }
+    void onDisconnect(BLEServer *pServer) override {
+        Serial.println("Device disconnected");
+        // 切断後に再度アドバタイズを開始 (再接続を可能にする)
+        pServer->startAdvertising();
+    }
+};
 
 void setup() {
     Serial.begin(115200);
@@ -53,9 +72,34 @@ void setup() {
     gfx->setTextSize(3);    // 文字を大きく
     gfx->println("TEST");
 
-    // --- BLE初期化 (M1: アドバタイズのみ) ---
+    // --- BLE初期化 ---
     BLEDevice::init("DigitalPinBadge");
+
+    // BLEサーバー作成 + 接続/切断コールバック登録
+    BLEServer *pServer = BLEDevice::createServer();
+    pServer->setCallbacks(new MyServerCallbacks());
+
+    // GATTサービス作成
+    BLEService *pService = pServer->createService(SERVICE_UUID);
+
+    // 制御キャラクタリスティック (Write) ※M2: コールバックなし
+    pService->createCharacteristic(
+        CONTROL_CHAR_UUID,
+        BLECharacteristic::PROPERTY_WRITE
+    );
+
+    // データキャラクタリスティック (Write Without Response) ※M2: コールバックなし
+    pService->createCharacteristic(
+        DATA_CHAR_UUID,
+        BLECharacteristic::PROPERTY_WRITE_NR
+    );
+
+    // サービス開始
+    pService->start();
+
+    // アドバタイズ開始 (Service UUIDを含めることでスマホ側で識別しやすくする)
     BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+    pAdvertising->addServiceUUID(SERVICE_UUID);
     pAdvertising->setMinPreferred(0x06);
     pAdvertising->setMinPreferred(0x12);
     BLEDevice::startAdvertising();
