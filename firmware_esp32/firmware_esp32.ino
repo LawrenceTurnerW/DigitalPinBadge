@@ -17,7 +17,12 @@
 #define LCD_DC   4
 #define LCD_RST  5
 #define LCD_BL   2
-#define LCD_MISO 9
+// LCD_MISO はコード上のダミー (Waveshare 0.71inch LCD は書き込み専用SPI で MISO ピンが
+// 物理的に存在しない)。ここで指定した GPIO は SPI バスに「予約」されるだけで、
+// 実線は出ていない。GPIO9 を BOOT ボタンに使うため、未使用の D4=GPIO6 に逃がしている。
+#define LCD_MISO 6
+// XIAO ESP32C3 の BOOT ボタンが GPIO9 にぶら下がっている。
+#define BOOT_BUTTON_PIN 9
 
 // --- BLE UUID 定義 ---
 #define SERVICE_UUID        "19B10000-E8F2-537E-4F6C-D104768A1214"
@@ -42,6 +47,7 @@ bool    imageReceiving     = false;
 BLEServer            *pServer        = nullptr;
 volatile uint16_t     bleConnId      = 0;
 volatile bool         bleConnected   = false;
+volatile bool         bleAdvertising = false; // true の間だけ BOOT ボタン押下を無効化
 volatile unsigned long lastActivityMs      = 0;
 volatile unsigned long lastImageDisplayMs  = 0; // 0 のときは「画像未受信 / 既処理済み」
 const unsigned long   IDLE_TIMEOUT_MS         = 10UL * 60UL * 1000UL; // 10分: 無通信タイムアウト
@@ -71,9 +77,12 @@ class MyServerCallbacks : public BLEServerCallbacks {
     }
     void onDisconnect(BLEServer *server) override {
         Serial.println("Device disconnected");
-        bleConnected = false;
-        // 切断後に再度アドバタイズを開始 (再接続を可能にする)
-        server->startAdvertising();
+        bleConnected   = false;
+        bleAdvertising = false;
+        // M6: 切断後はアドバタイズを止め、次の起動はBOOT押下を待つ。
+        // (常時アドバタイズしないことで省電力にする)
+        BLEDevice::stopAdvertising();
+        Serial.println("BLE advertising stopped (press BOOT to re-enable)");
     }
 };
 
@@ -255,16 +264,49 @@ void setup() {
     // サービス開始
     pService->start();
 
-    // アドバタイズ開始 (Service UUIDを含めることでスマホ側で識別しやすくする)
+    // アドバタイズの設定だけ済ませておき、起動はBOOTボタン押下待ち (M6)
     BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
     pAdvertising->addServiceUUID(SERVICE_UUID);
     pAdvertising->setMinPreferred(0x06);
     pAdvertising->setMinPreferred(0x12);
+    Serial.println("BLE ready (idle). Press BOOT button to start advertising.");
+
+    // BOOTボタン入力を準備 (内部プルアップ、押下で LOW)
+    pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
+}
+
+// BOOTボタンが押されてBLEを起動するときの処理
+static void startBleSession() {
+    if (bleAdvertising || bleConnected) return;
     BLEDevice::startAdvertising();
-    Serial.println("BLE advertising started: DigitalPinBadge");
+    bleAdvertising = true;
+    lastActivityMs = millis();
+    Serial.println("BLE advertising started by BOOT button");
+
+    // 視覚フィードバック: 「BLE」表示で待機中であることを伝える
+    gfx->fillScreen(BLACK);
+    gfx->setCursor(44, 70);
+    gfx->setTextColor(GREEN);
+    gfx->setTextSize(3);
+    gfx->println("BLE");
+}
+
+// BOOTボタンの単押しを検出するチェック関数 (loop から呼ぶ)
+// 押下 (LOW) のエッジで一度だけ startBleSession を呼ぶ。
+// 物理的にボタンが押し続けられる間は再発火しないようにする。
+static void checkBootButton() {
+    static bool wasPressed = false;
+    bool isPressed = (digitalRead(BOOT_BUTTON_PIN) == LOW);
+    if (isPressed && !wasPressed) {
+        startBleSession();
+    }
+    wasPressed = isPressed;
 }
 
 void loop() {
+    // M6: BOOTボタンの単押しを監視 (BLE起動前/接続中いずれの状態でも安全)
+    checkBootButton();
+
     if (bleConnected) {
         const unsigned long now = millis();
 
@@ -279,6 +321,13 @@ void loop() {
             Serial.printf("Idle timeout (%lu ms), forcing disconnect\n", IDLE_TIMEOUT_MS);
             pServer->disconnect(bleConnId);
         }
+    } else if (bleAdvertising) {
+        // 接続が来ないままアドバタイズ中で長時間経過したら止める (省電力)
+        if (millis() - lastActivityMs > IDLE_TIMEOUT_MS) {
+            Serial.println("Advertising idle timeout, stopping");
+            BLEDevice::stopAdvertising();
+            bleAdvertising = false;
+        }
     }
-    delay(1000);
+    delay(50); // ボタンチェックのレスポンスを上げるため短めに
 }

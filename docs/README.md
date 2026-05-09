@@ -66,4 +66,6 @@ LCDモジュール側のコネクタは **VCC / GND / DIN / CLK / CS / DC / RST 
 | **RST** (Reset) | **D3** | **GPIO 5** | `LCD_RST` | リセット |
 | **BL** (Backlight) | **D0** | **GPIO 2** | `LCD_BL` | バックライト制御 (Highで点灯) |
 
-> **補足:** ファームウェア内に `#define LCD_MISO 9` という定義があるが、これは `Arduino_ESP32SPI` コンストラクタが MISO 引数を要求するための **コード上のダミー** で、D9 ピンは物理的には何にも接続されない。
+その他、ESP32C3 オンボードの BOOT ボタン (GPIO 9) を BLE 起動トリガーとして使用 (M6)。
+
+> **補足:** ファームウェア内に `#define LCD_MISO 6` という定義があるが、これは `Arduino_ESP32SPI` コンストラクタが MISO 引数を要求するための **コード上のダミー** で、D4 (GPIO 6) ピンは物理的には何にも接続されない。元は GPIO 9 を使っていたが、BOOT ボタンと衝突するため D4=GPIO 6 に振り替えた。
