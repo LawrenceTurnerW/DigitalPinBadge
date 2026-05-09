@@ -1,4 +1,5 @@
 #include <Arduino_GFX_Library.h>
+#include <BLEDevice.h>
 
 // --- 色の定義 ---
 #define RED     0xF800
@@ -51,6 +52,14 @@ void setup() {
     gfx->setTextColor(WHITE);
     gfx->setTextSize(3);    // 文字を大きく
     gfx->println("TEST");
+
+    // --- BLE初期化 (M1: アドバタイズのみ) ---
+    BLEDevice::init("DigitalPinBadge");
+    BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+    pAdvertising->setMinPreferred(0x06);
+    pAdvertising->setMinPreferred(0x12);
+    BLEDevice::startAdvertising();
+    Serial.println("BLE advertising started: DigitalPinBadge");
 }
 
 void loop() {
