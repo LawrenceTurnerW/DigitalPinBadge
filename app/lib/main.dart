@@ -4,12 +4,18 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:image/image.dart' as img;
+import 'package:image_picker/image_picker.dart';
 
 // --- BLE UUID 定義 (firmware 側と一致させること) ---
 const String _serviceUuid     = '19b10000-e8f2-537e-4f6c-d104768a1214';
 const String _controlCharUuid = '19b10001-e8f2-537e-4f6c-d104768a1214';
 const String _dataCharUuid    = '19b10002-e8f2-537e-4f6c-d104768a1214';
 const String _testImageAsset  = 'assets/test_image.rgb565';
+
+const int _imageWidth  = 160;
+const int _imageHeight = 160;
+const int _imageBytes  = _imageWidth * _imageHeight * 2; // RGB565 = 2 byte/px
 
 void main() {
   FlutterBluePlus.setLogLevel(LogLevel.warning);
@@ -49,6 +55,11 @@ class _ScanScreenState extends State<ScanScreen> {
   int _sentBytes = 0;
   int _totalBytes = 0;
   String? _sendStatus;
+
+  // ピックした画像 (160x160 RGB565 LE バイト列とプレビュー)
+  Uint8List? _pickedRgb565;
+  Uint8List? _pickedPreviewPng;
+  String? _pickedFileName;
 
   StreamSubscription<List<ScanResult>>? _scanSub;
   StreamSubscription<bool>? _scanStateSub;
@@ -126,11 +137,87 @@ class _ScanScreenState extends State<ScanScreen> {
     });
   }
 
-  /// 制御 0x01 → データチャンク → 制御 0x02 のシーケンスでテスト画像を送信する。
-  Future<void> _sendTestImage() async {
-    if (_connectedDevice == null || _isSending) return;
+  /// ギャラリーから画像を選んで 160x160 RGB565 に変換、状態に保存する。
+  Future<void> _pickImage() async {
+    if (_isSending) return;
 
-    // サービスから2つのキャラクタリスティックを引く
+    final picker = ImagePicker();
+    final picked = await picker.pickImage(source: ImageSource.gallery);
+    if (picked == null) return;
+
+    setState(() => _sendStatus = 'Decoding & converting...');
+
+    try {
+      final bytes = await picked.readAsBytes();
+      // 重い変換は isolate で
+      final result = await Future(() => _convertToRgb565(bytes));
+
+      if (!mounted) return;
+      setState(() {
+        _pickedRgb565 = result.rgb565;
+        _pickedPreviewPng = result.previewPng;
+        _pickedFileName = picked.name;
+        _sendStatus = 'Picked: ${picked.name}';
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() => _sendStatus = 'Decode error: $e');
+      }
+    }
+  }
+
+  static _ConvertResult _convertToRgb565(Uint8List sourceBytes) {
+    final decoded = img.decodeImage(sourceBytes);
+    if (decoded == null) {
+      throw const FormatException('Could not decode image');
+    }
+    final resized = img.copyResize(
+      decoded,
+      width: _imageWidth,
+      height: _imageHeight,
+      interpolation: img.Interpolation.linear,
+    );
+
+    final rgb565 = Uint8List(_imageBytes);
+    int idx = 0;
+    for (int y = 0; y < _imageHeight; y++) {
+      for (int x = 0; x < _imageWidth; x++) {
+        final px = resized.getPixel(x, y);
+        final r = px.r.toInt();
+        final g = px.g.toInt();
+        final b = px.b.toInt();
+        // RGB888 → RGB565
+        final v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+        // リトルエンディアンで格納 (firmware と一致)
+        rgb565[idx]     = v & 0xFF;
+        rgb565[idx + 1] = (v >> 8) & 0xFF;
+        idx += 2;
+      }
+    }
+
+    final previewPng = Uint8List.fromList(img.encodePng(resized));
+    return _ConvertResult(rgb565: rgb565, previewPng: previewPng);
+  }
+
+  Future<void> _sendTestImage() async {
+    final asset = await rootBundle.load(_testImageAsset);
+    await _sendBytes(asset.buffer.asUint8List(), label: 'test image');
+  }
+
+  Future<void> _sendPickedImage() async {
+    final bytes = _pickedRgb565;
+    if (bytes == null) return;
+    await _sendBytes(bytes, label: _pickedFileName ?? 'picked image');
+  }
+
+  /// 制御 0x01 → データチャンク → 制御 0x02 のシーケンスで画像を送信する。
+  Future<void> _sendBytes(Uint8List data, {required String label}) async {
+    if (_connectedDevice == null || _isSending) return;
+    if (data.length != _imageBytes) {
+      _showSnack('Invalid image size: ${data.length} (expected $_imageBytes)');
+      return;
+    }
+
     BluetoothCharacteristic? controlChar;
     BluetoothCharacteristic? dataChar;
     for (final service in _services) {
@@ -146,41 +233,31 @@ class _ScanScreenState extends State<ScanScreen> {
       return;
     }
 
-    // アセットからテスト画像をロード
-    final bytes = await rootBundle.load(_testImageAsset);
-    final data = bytes.buffer.asUint8List();
     final size = data.length;
-
     setState(() {
       _isSending = true;
       _sentBytes = 0;
       _totalBytes = size;
-      _sendStatus = 'Negotiating MTU...';
+      _sendStatus = 'Preparing ($label)';
     });
 
     try {
-      // 接続優先度を HIGH に: Android の BLE 接続インターバルを ~7.5ms に短くし、
-      // 単位時間あたりの送受信機会を増やす (取りこぼし低減 + 高速化)
       try {
         await _connectedDevice!.requestConnectionPriority(
           connectionPriorityRequest: ConnectionPriority.high,
         );
       } catch (_) {}
 
-      // MTU を大きくして転送を高速化 (Android のみ; iOS は自動)
       int mtu = 23;
       try {
         mtu = await _connectedDevice!.requestMtu(247);
-      } catch (_) {
-        // requestMtu 非対応なら既定のまま
-      }
+      } catch (_) {}
       final chunkSize = (mtu - 3).clamp(20, 512);
 
       setState(() {
         _sendStatus = 'MTU=$mtu chunk=$chunkSize → sending START';
       });
 
-      // START_TRANSFER (0x01 + 4-byte LE size)
       final startCmd = Uint8List.fromList([
         0x01,
         size & 0xFF,
@@ -190,13 +267,10 @@ class _ScanScreenState extends State<ScanScreen> {
       ]);
       await controlChar.write(startCmd);
 
-      // データチャンクを順次送信。
-      // 信頼性のため Write with Response を使う (各チャンクごとに ACK 待ち)。
-      // WRITE_NR より遅いが、BLE LL 層で取りこぼしが起きないので確実。
+      // 信頼性のため Write with Response
       for (int offset = 0; offset < size; offset += chunkSize) {
         final end = (offset + chunkSize > size) ? size : offset + chunkSize;
         await dataChar.write(data.sublist(offset, end), withoutResponse: false);
-
         if (mounted && (offset % (chunkSize * 16) == 0 || end == size)) {
           setState(() {
             _sentBytes = end;
@@ -205,19 +279,13 @@ class _ScanScreenState extends State<ScanScreen> {
         }
       }
 
-      // END_TRANSFER (0x02)
       await controlChar.write(Uint8List.fromList([0x02]));
-
       if (mounted) {
-        setState(() {
-          _sendStatus = 'Done. Sent $size bytes';
-        });
+        setState(() => _sendStatus = 'Done. Sent $size bytes ($label)');
       }
     } catch (e) {
       if (mounted) {
-        setState(() {
-          _sendStatus = 'Error: $e';
-        });
+        setState(() => _sendStatus = 'Error: $e');
       }
     } finally {
       if (mounted) {
@@ -312,7 +380,7 @@ class _ScanScreenState extends State<ScanScreen> {
           ),
         ),
 
-        // テスト画像送信
+        // 画像を選んで送信
         Card(
           margin: const EdgeInsets.symmetric(horizontal: 16),
           child: Padding(
@@ -320,24 +388,110 @@ class _ScanScreenState extends State<ScanScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text('Test Image (assets/test_image.rgb565)',
-                    style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text('Pick & Send', style: TextStyle(fontWeight: FontWeight.bold)),
                 const SizedBox(height: 12),
-                ElevatedButton.icon(
-                  onPressed: _isSending ? null : _sendTestImage,
-                  icon: const Icon(Icons.send),
-                  label: Text(_isSending ? 'Sending...' : 'Send Test Image'),
+                Row(
+                  children: [
+                    if (_pickedPreviewPng != null) ...[
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(80),
+                        child: Image.memory(
+                          _pickedPreviewPng!,
+                          width: 80,
+                          height: 80,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _pickedFileName ?? '',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '160x160 RGB565 (${_pickedRgb565!.length} bytes)',
+                              style: const TextStyle(fontSize: 11, color: Colors.black54),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ] else
+                      const Expanded(
+                        child: Text(
+                          'No image selected',
+                          style: TextStyle(color: Colors.black54),
+                        ),
+                      ),
+                  ],
                 ),
-                if (_isSending || _sendStatus != null) ...[
-                  const SizedBox(height: 12),
-                  LinearProgressIndicator(value: _isSending ? progress : null),
-                  const SizedBox(height: 6),
-                  Text(_sendStatus ?? '', style: const TextStyle(fontSize: 12)),
-                ],
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _isSending ? null : _pickImage,
+                        icon: const Icon(Icons.photo_library),
+                        label: const Text('Pick'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: (_isSending || _pickedRgb565 == null) ? null : _sendPickedImage,
+                        icon: const Icon(Icons.send),
+                        label: const Text('Send'),
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
         ),
+
+        const SizedBox(height: 8),
+
+        // テスト画像送信 (デバッグ用)
+        Card(
+          margin: const EdgeInsets.symmetric(horizontal: 16),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('Bundled Test Image',
+                    style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _isSending ? null : _sendTestImage,
+                  icon: const Icon(Icons.science),
+                  label: const Text('Send Test Image'),
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        // 進捗表示
+        if (_isSending || _sendStatus != null) ...[
+          const SizedBox(height: 12),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                LinearProgressIndicator(value: _isSending ? progress : null),
+                const SizedBox(height: 6),
+                Text(_sendStatus ?? '', style: const TextStyle(fontSize: 12)),
+              ],
+            ),
+          ),
+        ],
 
         const SizedBox(height: 16),
         const Padding(
@@ -378,4 +532,10 @@ class _ScanScreenState extends State<ScanScreen> {
     if (p.indicate) list.add('INDICATE');
     return list.isEmpty ? '(none)' : list.join(', ');
   }
+}
+
+class _ConvertResult {
+  final Uint8List rgb565;
+  final Uint8List previewPng;
+  _ConvertResult({required this.rgb565, required this.previewPng});
 }
