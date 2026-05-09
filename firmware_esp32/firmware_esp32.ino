@@ -132,12 +132,14 @@ class MyControlCharacteristicCallbacks : public BLECharacteristicCallbacks {
             }
             if (receivedBytes == expectedImageSize) {
                 Serial.printf("Total received: %u bytes (OK)\n", (unsigned)receivedBytes);
-                // M4: 画像描画はまだ行わない。受信完了を画面で示すだけ。
-                gfx->fillScreen(BLUE);
-                gfx->setCursor(44, 70);
-                gfx->setTextColor(WHITE);
-                gfx->setTextSize(3);
-                gfx->println("DONE");
+                // M5: 受信した RGB565 画像を LCD に描画する。
+                // imageBuffer はリトルエンディアンで詰められた 51200 バイト。
+                // draw16bitRGBBitmap は uint16_t* を受け取るのでキャストする。
+                gfx->draw16bitRGBBitmap(
+                    0, 0,
+                    reinterpret_cast<uint16_t *>(imageBuffer),
+                    IMAGE_WIDTH, IMAGE_HEIGHT);
+                Serial.println("Image drawn");
             } else {
                 Serial.printf("Total received: %u bytes (Expected: %u, MISMATCH)\n",
                               (unsigned)receivedBytes, (unsigned)expectedImageSize);
