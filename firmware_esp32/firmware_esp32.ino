@@ -42,8 +42,14 @@ bool    imageReceiving     = false;
 BLEServer            *pServer        = nullptr;
 volatile uint16_t     bleConnId      = 0;
 volatile bool         bleConnected   = false;
-volatile unsigned long lastActivityMs = 0;
-const unsigned long   IDLE_TIMEOUT_MS = 10UL * 60UL * 1000UL; // 10分
+volatile unsigned long lastActivityMs      = 0;
+volatile unsigned long lastImageDisplayMs  = 0; // 0 のときは「画像未受信 / 既処理済み」
+const unsigned long   IDLE_TIMEOUT_MS         = 10UL * 60UL * 1000UL; // 10分: 無通信タイムアウト
+const unsigned long   POST_RECEIVE_TIMEOUT_MS = 5000;                 // 5秒: 画像表示後の自動切断
+
+// --- バックライト ---
+// 注: M8 (PWM減光) はLCDモジュール内部で BL ラインに常時給電パスがあり
+// GPIO 制御では大幅減光できないため、現状は単純に HIGH 固定。詳細 PLAN.md。
 
 // --- データバス設定 ---
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, LCD_MISO);
@@ -58,9 +64,10 @@ Arduino_GFX *gfx = new Arduino_GC9D01(bus, LCD_RST, 0 /* rotation */, false /* I
 class MyServerCallbacks : public BLEServerCallbacks {
     void onConnect(BLEServer *server) override {
         Serial.println("Device connected");
-        bleConnId      = server->getConnId();
-        bleConnected   = true;
-        lastActivityMs = millis();
+        bleConnId          = server->getConnId();
+        bleConnected       = true;
+        lastActivityMs     = millis();
+        lastImageDisplayMs = 0; // 新規セッションでは画像表示後タイマーをリセット
     }
     void onDisconnect(BLEServer *server) override {
         Serial.println("Device disconnected");
@@ -140,6 +147,8 @@ class MyControlCharacteristicCallbacks : public BLECharacteristicCallbacks {
                     reinterpret_cast<uint16_t *>(imageBuffer),
                     IMAGE_WIDTH, IMAGE_HEIGHT);
                 Serial.println("Image drawn");
+                // M7: 画像表示後の自動切断タイマーを起動 (loop で消費)
+                lastImageDisplayMs = millis();
             } else {
                 Serial.printf("Total received: %u bytes (Expected: %u, MISMATCH)\n",
                               (unsigned)receivedBytes, (unsigned)expectedImageSize);
@@ -187,6 +196,9 @@ void setup() {
     Serial.begin(115200);
 
     // バックライト点灯
+    // M8 (PWM減光) はハードウェア制約 (LCDモジュール内部で BL ラインに常時電源
+    // 給電のパスがあるため、GPIO 制御では大幅な減光ができない) によりブロック
+    // 扱い。詳細は PLAN.md M8 を参照。
     pinMode(LCD_BL, OUTPUT);
     digitalWrite(LCD_BL, HIGH);
 
@@ -253,11 +265,20 @@ void setup() {
 }
 
 void loop() {
-    // アイドルタイムアウト: N秒間 BLE 書き込みがなければ切断する
-    if (bleConnected && (millis() - lastActivityMs > IDLE_TIMEOUT_MS)) {
-        Serial.printf("Idle timeout (%lu ms), forcing disconnect\n", IDLE_TIMEOUT_MS);
-        pServer->disconnect(bleConnId);
-        // この後 onDisconnect が呼ばれて bleConnected が false になり、再アドバタイズも始まる
+    if (bleConnected) {
+        const unsigned long now = millis();
+
+        // M7: 画像表示後の自動切断 (転送が終わったらすぐ切る)
+        if (lastImageDisplayMs != 0 && (now - lastImageDisplayMs > POST_RECEIVE_TIMEOUT_MS)) {
+            Serial.printf("Post-receive timeout (%lu ms), disconnecting\n", POST_RECEIVE_TIMEOUT_MS);
+            lastImageDisplayMs = 0;
+            pServer->disconnect(bleConnId);
+        }
+        // M7 部分実装: 無通信タイムアウト (どのコマンドも来ないまま長時間放置されたケース)
+        else if (now - lastActivityMs > IDLE_TIMEOUT_MS) {
+            Serial.printf("Idle timeout (%lu ms), forcing disconnect\n", IDLE_TIMEOUT_MS);
+            pServer->disconnect(bleConnId);
+        }
     }
     delay(1000);
 }
