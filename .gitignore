@@ -31,3 +31,4 @@ tools/output.rgb565
 
 # --- Claude Code ローカル設定 ---
 .claude/settings.local.json
+.claude/scheduled_tasks.lock
