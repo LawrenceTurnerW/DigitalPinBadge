@@ -1,122 +1,232 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 void main() {
-  runApp(const MyApp());
+  FlutterBluePlus.setLogLevel(LogLevel.warning);
+  runApp(const PinBadgeApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class PinBadgeApp extends StatelessWidget {
+  const PinBadgeApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
-      theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
-      ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      title: 'DigitalPinBadge',
+      theme: ThemeData(colorSchemeSeed: Colors.blue, useMaterial3: true),
+      home: const ScanScreen(),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+class ScanScreen extends StatefulWidget {
+  const ScanScreen({super.key});
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<ScanScreen> createState() => _ScanScreenState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _ScanScreenState extends State<ScanScreen> {
+  static const String targetName = 'DigitalPinBadge';
 
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
+  final List<ScanResult> _results = [];
+  bool _isScanning = false;
+  BluetoothDevice? _connectedDevice;
+  List<BluetoothService> _services = [];
+
+  StreamSubscription<List<ScanResult>>? _scanSub;
+  StreamSubscription<bool>? _scanStateSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _scanSub = FlutterBluePlus.scanResults.listen((results) {
+      setState(() {
+        _results
+          ..clear()
+          ..addAll(results);
+      });
+    });
+    _scanStateSub = FlutterBluePlus.isScanning.listen((scanning) {
+      setState(() => _isScanning = scanning);
     });
   }
 
   @override
+  void dispose() {
+    _scanSub?.cancel();
+    _scanStateSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _startScan() async {
+    setState(() => _results.clear());
+    try {
+      await FlutterBluePlus.startScan(
+        withNames: const [targetName],
+        timeout: const Duration(seconds: 10),
+      );
+    } catch (e) {
+      _showSnack('Scan error: $e');
+    }
+  }
+
+  Future<void> _stopScan() async {
+    try {
+      await FlutterBluePlus.stopScan();
+    } catch (_) {}
+  }
+
+  Future<void> _connect(BluetoothDevice device) async {
+    await _stopScan();
+    try {
+      await device.connect(
+        timeout: const Duration(seconds: 10),
+        license: License.free,
+      );
+      final services = await device.discoverServices();
+      if (!mounted) return;
+      setState(() {
+        _connectedDevice = device;
+        _services = services;
+      });
+    } catch (e) {
+      _showSnack('Connect error: $e');
+    }
+  }
+
+  Future<void> _disconnect() async {
+    try {
+      await _connectedDevice?.disconnect();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _connectedDevice = null;
+      _services = [];
+    });
+  }
+
+  void _showSnack(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    final connected = _connectedDevice != null;
     return Scaffold(
       appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
+        title: const Text('DigitalPinBadge'),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
       ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
-          children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+      body: connected ? _buildConnectedView() : _buildScanView(),
+      floatingActionButton: connected
+          ? FloatingActionButton.extended(
+              onPressed: _disconnect,
+              icon: const Icon(Icons.bluetooth_disabled),
+              label: const Text('Disconnect'),
+            )
+          : FloatingActionButton.extended(
+              onPressed: _isScanning ? _stopScan : _startScan,
+              icon: Icon(_isScanning ? Icons.stop : Icons.bluetooth_searching),
+              label: Text(_isScanning ? 'Stop' : 'Scan'),
             ),
+    );
+  }
+
+  Widget _buildScanView() {
+    if (_results.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(_isScanning ? Icons.bluetooth_searching : Icons.bluetooth, size: 64),
+            const SizedBox(height: 16),
+            Text(_isScanning
+                ? 'Scanning for $targetName...'
+                : 'Tap "Scan" to find $targetName'),
           ],
         ),
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
-      ),
+      );
+    }
+    return ListView.separated(
+      itemCount: _results.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (_, i) {
+        final r = _results[i];
+        final name = r.device.platformName.isEmpty ? '(unnamed)' : r.device.platformName;
+        return ListTile(
+          leading: const Icon(Icons.bluetooth),
+          title: Text(name),
+          subtitle: Text('${r.device.remoteId} · RSSI ${r.rssi} dBm'),
+          trailing: ElevatedButton(
+            onPressed: () => _connect(r.device),
+            child: const Text('Connect'),
+          ),
+        );
+      },
     );
+  }
+
+  Widget _buildConnectedView() {
+    final device = _connectedDevice!;
+    return ListView(
+      children: [
+        Card(
+          margin: const EdgeInsets.all(16),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Connected', style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 4),
+                Text(device.platformName, style: const TextStyle(fontSize: 18)),
+                Text(
+                  device.remoteId.toString(),
+                  style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 16),
+          child: Text('Services', style: TextStyle(fontWeight: FontWeight.bold)),
+        ),
+        for (final service in _services)
+          ExpansionTile(
+            initiallyExpanded: true,
+            title: Text(
+              service.uuid.toString().toUpperCase(),
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+            subtitle: Text('${service.characteristics.length} characteristic(s)'),
+            children: [
+              for (final c in service.characteristics)
+                ListTile(
+                  dense: true,
+                  title: Text(
+                    c.uuid.toString().toUpperCase(),
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                  ),
+                  subtitle: Text(_describeProperties(c.properties)),
+                ),
+            ],
+          ),
+        const SizedBox(height: 80),
+      ],
+    );
+  }
+
+  String _describeProperties(CharacteristicProperties p) {
+    final list = <String>[];
+    if (p.read) list.add('READ');
+    if (p.write) list.add('WRITE');
+    if (p.writeWithoutResponse) list.add('WRITE_NR');
+    if (p.notify) list.add('NOTIFY');
+    if (p.indicate) list.add('INDICATE');
+    return list.isEmpty ? '(none)' : list.join(', ');
   }
 }
