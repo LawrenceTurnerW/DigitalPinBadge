@@ -17,3 +17,17 @@ bin/
 .vscode/
 
 *.env
+
+# --- Python venv (tools/) ---
+tools/Include/
+tools/Lib/
+tools/Scripts/
+tools/pyvenv.cfg
+__pycache__/
+*.pyc
+
+# tools/ で生成される画像バイナリ
+tools/output.rgb565
+
+# --- Claude Code ローカル設定 ---
+.claude/settings.local.json
