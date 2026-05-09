@@ -45,8 +45,9 @@ https://www.amazon.co.jp/dp/B0DQ11Y7SG?ref=ppx_yo2ov_dt_b_fed_asin_title&th=1
 #### 2. データキャラクタリスティック
 
 - **UUID:** `19B10002-E8F2-537E-4F6C-D104768A1214`
-- **パーミッション:** `Write Without Response`
+- **パーミッション:** `Write` または `Write Without Response`
 - **用途:** 160x160ピクセル、RGB565形式（合計51,200バイト）の画像データを、MTUサイズに合わせて分割（チャンク化）して送信します。バッジ側は、制御キャラクタリスティックで受信した合計サイズに達するまで、このキャラクタリスティックで受信したデータをバッファに蓄積します。
+- **推奨モード:** **`Write` (with response)**。各チャンクごとに ACK が返るためフロー制御が効き、取りこぼしが起きない。`Write Without Response` は速いが ACK がなく、ESP32 側の受信バッファ容量を超えるペースで送ると取りこぼす。
 
 ### XIAO ESP32C3 接続構成表
 

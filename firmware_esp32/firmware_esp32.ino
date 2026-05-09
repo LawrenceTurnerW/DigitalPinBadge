@@ -24,6 +24,17 @@
 #define CONTROL_CHAR_UUID   "19B10001-E8F2-537E-4F6C-D104768A1214"
 #define DATA_CHAR_UUID      "19B10002-E8F2-537E-4F6C-D104768A1214"
 
+// --- 画像バッファと受信状態 ---
+#define IMAGE_WIDTH       160
+#define IMAGE_HEIGHT      160
+#define PIXEL_SIZE        2  // RGB565
+#define IMAGE_BUFFER_SIZE (IMAGE_WIDTH * IMAGE_HEIGHT * PIXEL_SIZE)  // 51200 バイト
+
+uint8_t imageBuffer[IMAGE_BUFFER_SIZE];
+size_t  receivedBytes      = 0;
+size_t  expectedImageSize  = 0;
+bool    imageReceiving     = false;
+
 // --- データバス設定 ---
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, LCD_MISO);
 
@@ -42,9 +53,14 @@ class MyServerCallbacks : public BLEServerCallbacks {
     }
 };
 
+// --- 受信状態をリセットするヘルパ ---
+static void resetReceiveState() {
+    imageReceiving    = false;
+    receivedBytes     = 0;
+    expectedImageSize = 0;
+}
+
 // --- 制御キャラクタリスティック コールバック ---
-// M3: コマンドを受信したらシリアルにログ出力するだけ。
-//     状態管理や描画は M4 / M5 で追加する。
 class MyControlCharacteristicCallbacks : public BLECharacteristicCallbacks {
     void onWrite(BLECharacteristic *pCharacteristic) override {
         size_t length = pCharacteristic->getLength();
@@ -58,20 +74,90 @@ class MyControlCharacteristicCallbacks : public BLECharacteristicCallbacks {
         Serial.printf("Control received command: 0x%02X (length: %u)\n", command, (unsigned)length);
 
         if (command == 0x01) { // START_TRANSFER
-            if (length >= 5) {
-                // 4バイトのリトルエンディアン整数として画像サイズを取り出す
-                size_t expectedSize = (size_t)pData[1]
-                                    | ((size_t)pData[2] << 8)
-                                    | ((size_t)pData[3] << 16)
-                                    | ((size_t)pData[4] << 24);
-                Serial.printf("Image transfer started. Expected size: %u bytes\n", (unsigned)expectedSize);
-            } else {
+            if (length < 5) {
                 Serial.println("Error: START_TRANSFER missing 4-byte size");
+                return;
             }
+            // 4バイトのリトルエンディアン整数として画像サイズを取り出す
+            size_t size = (size_t)pData[1]
+                        | ((size_t)pData[2] << 8)
+                        | ((size_t)pData[3] << 16)
+                        | ((size_t)pData[4] << 24);
+
+            if (size == 0 || size > IMAGE_BUFFER_SIZE) {
+                Serial.printf("Error: invalid image size %u (max %u)\n",
+                              (unsigned)size, (unsigned)IMAGE_BUFFER_SIZE);
+                resetReceiveState();
+                return;
+            }
+
+            // 状態リセット + バッファクリア
+            expectedImageSize = size;
+            receivedBytes     = 0;
+            imageReceiving    = true;
+            memset(imageBuffer, 0, IMAGE_BUFFER_SIZE);
+
+            Serial.printf("Image transfer started. Expected size: %u bytes\n",
+                          (unsigned)expectedImageSize);
+
+            // 受信中の画面表示 (円形LCDに収まるよう4文字 size=3 で表示)
+            gfx->fillScreen(BLUE);
+            gfx->setCursor(44, 70);
+            gfx->setTextColor(WHITE);
+            gfx->setTextSize(3);
+            gfx->println("RECV");
+
         } else if (command == 0x02) { // END_TRANSFER
-            Serial.println("END_TRANSFER received");
+            if (!imageReceiving) {
+                Serial.println("END_TRANSFER received but not in receiving state");
+                return;
+            }
+            if (receivedBytes == expectedImageSize) {
+                Serial.printf("Total received: %u bytes (OK)\n", (unsigned)receivedBytes);
+                // M4: 画像描画はまだ行わない。受信完了を画面で示すだけ。
+                gfx->fillScreen(BLUE);
+                gfx->setCursor(44, 70);
+                gfx->setTextColor(WHITE);
+                gfx->setTextSize(3);
+                gfx->println("DONE");
+            } else {
+                Serial.printf("Total received: %u bytes (Expected: %u, MISMATCH)\n",
+                              (unsigned)receivedBytes, (unsigned)expectedImageSize);
+            }
+            resetReceiveState();
+
         } else {
             Serial.printf("Unknown command: 0x%02X\n", command);
+        }
+    }
+};
+
+// --- データキャラクタリスティック コールバック ---
+class MyDataCharacteristicCallbacks : public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) override {
+        if (!imageReceiving) {
+            return; // 0x01 を受け取る前のデータは捨てる
+        }
+        size_t length = pCharacteristic->getLength();
+        if (length == 0) return;
+
+        if (receivedBytes + length > IMAGE_BUFFER_SIZE) {
+            Serial.printf("Error: buffer overflow prevented (received=%u, incoming=%u, buffer=%u)\n",
+                          (unsigned)receivedBytes, (unsigned)length, (unsigned)IMAGE_BUFFER_SIZE);
+            resetReceiveState();
+            return;
+        }
+
+        uint8_t *pData = pCharacteristic->getData();
+        memcpy(&imageBuffer[receivedBytes], pData, length);
+        const size_t prev = receivedBytes;
+        receivedBytes += length;
+
+        // 5KB ごとに進捗ログ (取りこぼしの位置を切り分けるため)
+        const size_t step = 5 * 1024;
+        if ((prev / step) != (receivedBytes / step)) {
+            Serial.printf("Data progress: %u / %u bytes (chunk=%u)\n",
+                          (unsigned)receivedBytes, (unsigned)expectedImageSize, (unsigned)length);
         }
     }
 };
@@ -123,11 +209,15 @@ void setup() {
     );
     pControlChar->setCallbacks(new MyControlCharacteristicCallbacks());
 
-    // データキャラクタリスティック (Write Without Response) ※M2: コールバックなし
-    pService->createCharacteristic(
+    // データキャラクタリスティック + コールバック登録。
+    // 信頼性のため Write (with response) と Write Without Response の両方を許可し、
+    // クライアント側で選択できるようにする。51200バイトの転送では WRITE_NR は
+    // ESP32 側で取りこぼしやすいため、アプリは通常 WRITE を使う運用とする。
+    BLECharacteristic *pDataChar = pService->createCharacteristic(
         DATA_CHAR_UUID,
-        BLECharacteristic::PROPERTY_WRITE_NR
+        BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
     );
+    pDataChar->setCallbacks(new MyDataCharacteristicCallbacks());
 
     // サービス開始
     pService->start();
