@@ -42,6 +42,40 @@ class MyServerCallbacks : public BLEServerCallbacks {
     }
 };
 
+// --- 制御キャラクタリスティック コールバック ---
+// M3: コマンドを受信したらシリアルにログ出力するだけ。
+//     状態管理や描画は M4 / M5 で追加する。
+class MyControlCharacteristicCallbacks : public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) override {
+        size_t length = pCharacteristic->getLength();
+        if (length == 0) {
+            Serial.println("Control: empty write");
+            return;
+        }
+
+        uint8_t *pData = pCharacteristic->getData();
+        uint8_t command = pData[0];
+        Serial.printf("Control received command: 0x%02X (length: %u)\n", command, (unsigned)length);
+
+        if (command == 0x01) { // START_TRANSFER
+            if (length >= 5) {
+                // 4バイトのリトルエンディアン整数として画像サイズを取り出す
+                size_t expectedSize = (size_t)pData[1]
+                                    | ((size_t)pData[2] << 8)
+                                    | ((size_t)pData[3] << 16)
+                                    | ((size_t)pData[4] << 24);
+                Serial.printf("Image transfer started. Expected size: %u bytes\n", (unsigned)expectedSize);
+            } else {
+                Serial.println("Error: START_TRANSFER missing 4-byte size");
+            }
+        } else if (command == 0x02) { // END_TRANSFER
+            Serial.println("END_TRANSFER received");
+        } else {
+            Serial.printf("Unknown command: 0x%02X\n", command);
+        }
+    }
+};
+
 void setup() {
     Serial.begin(115200);
 
@@ -82,11 +116,12 @@ void setup() {
     // GATTサービス作成
     BLEService *pService = pServer->createService(SERVICE_UUID);
 
-    // 制御キャラクタリスティック (Write) ※M2: コールバックなし
-    pService->createCharacteristic(
+    // 制御キャラクタリスティック (Write) + コールバック登録
+    BLECharacteristic *pControlChar = pService->createCharacteristic(
         CONTROL_CHAR_UUID,
         BLECharacteristic::PROPERTY_WRITE
     );
+    pControlChar->setCallbacks(new MyControlCharacteristicCallbacks());
 
     // データキャラクタリスティック (Write Without Response) ※M2: コールバックなし
     pService->createCharacteristic(
