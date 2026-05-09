@@ -35,6 +35,16 @@ size_t  receivedBytes      = 0;
 size_t  expectedImageSize  = 0;
 bool    imageReceiving     = false;
 
+// --- BLE接続状態 (M7 部分実装: アイドルタイムアウトで強制切断) ---
+// flutter_blue_plus などの一部クライアントが切断時に LL_TERMINATE_IND を
+// 送らずに GATT を閉じてしまうケースで、ESP32 側が「ゴースト接続」状態に
+// 留まるのを避けるため、ペリフェラル側からも一定時間無通信なら切断する。
+BLEServer            *pServer        = nullptr;
+volatile uint16_t     bleConnId      = 0;
+volatile bool         bleConnected   = false;
+volatile unsigned long lastActivityMs = 0;
+const unsigned long   IDLE_TIMEOUT_MS = 10UL * 60UL * 1000UL; // 10分
+
 // --- データバス設定 ---
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, LCD_MISO);
 
@@ -42,14 +52,21 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, L
 Arduino_GFX *gfx = new Arduino_GC9D01(bus, LCD_RST, 0 /* rotation */, false /* IPS */);
 
 // --- BLE接続コールバック ---
+// connId は BLEServer::getConnId() で取得できるため、param付きオーバーロード
+// (esp_ble_gatts_cb_param_t を要求するもの) は使わない。これにより
+// esp_gatts_api.h の追加 include を避け、移植性を上げている。
 class MyServerCallbacks : public BLEServerCallbacks {
-    void onConnect(BLEServer *pServer) override {
+    void onConnect(BLEServer *server) override {
         Serial.println("Device connected");
+        bleConnId      = server->getConnId();
+        bleConnected   = true;
+        lastActivityMs = millis();
     }
-    void onDisconnect(BLEServer *pServer) override {
+    void onDisconnect(BLEServer *server) override {
         Serial.println("Device disconnected");
+        bleConnected = false;
         // 切断後に再度アドバタイズを開始 (再接続を可能にする)
-        pServer->startAdvertising();
+        server->startAdvertising();
     }
 };
 
@@ -63,6 +80,7 @@ static void resetReceiveState() {
 // --- 制御キャラクタリスティック コールバック ---
 class MyControlCharacteristicCallbacks : public BLECharacteristicCallbacks {
     void onWrite(BLECharacteristic *pCharacteristic) override {
+        lastActivityMs = millis();
         size_t length = pCharacteristic->getLength();
         if (length == 0) {
             Serial.println("Control: empty write");
@@ -135,6 +153,7 @@ class MyControlCharacteristicCallbacks : public BLECharacteristicCallbacks {
 // --- データキャラクタリスティック コールバック ---
 class MyDataCharacteristicCallbacks : public BLECharacteristicCallbacks {
     void onWrite(BLECharacteristic *pCharacteristic) override {
+        lastActivityMs = millis();
         if (!imageReceiving) {
             return; // 0x01 を受け取る前のデータは捨てる
         }
@@ -195,8 +214,8 @@ void setup() {
     // --- BLE初期化 ---
     BLEDevice::init("DigitalPinBadge");
 
-    // BLEサーバー作成 + 接続/切断コールバック登録
-    BLEServer *pServer = BLEDevice::createServer();
+    // BLEサーバー作成 + 接続/切断コールバック登録 (pServer はグローバル)
+    pServer = BLEDevice::createServer();
     pServer->setCallbacks(new MyServerCallbacks());
 
     // GATTサービス作成
@@ -232,5 +251,11 @@ void setup() {
 }
 
 void loop() {
+    // アイドルタイムアウト: N秒間 BLE 書き込みがなければ切断する
+    if (bleConnected && (millis() - lastActivityMs > IDLE_TIMEOUT_MS)) {
+        Serial.printf("Idle timeout (%lu ms), forcing disconnect\n", IDLE_TIMEOUT_MS);
+        pServer->disconnect(bleConnId);
+        // この後 onDisconnect が呼ばれて bleConnected が false になり、再アドバタイズも始まる
+    }
     delay(1000);
 }
