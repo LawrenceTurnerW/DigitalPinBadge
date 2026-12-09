@@ -2,6 +2,7 @@
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
+#include <LittleFS.h>
 
 // --- 色の定義 ---
 #define RED     0xF800
@@ -39,6 +40,15 @@ uint8_t imageBuffer[IMAGE_BUFFER_SIZE];
 size_t  receivedBytes      = 0;
 size_t  expectedImageSize  = 0;
 bool    imageReceiving     = false;
+
+// --- フラッシュ保存 (U2) ---
+// 受信した画像を LittleFS 上のファイルに保存し、起動時にそれを読み出して描画する。
+// 電源OFFしても直前の画像が保持される。
+const char *IMAGE_FILE_PATH = "/last_image.rgb565";
+bool littleFsReady = false;
+// 前方宣言: コールバックから呼び出すため、定義より先に名前を見せておく。
+static void saveImageToFlash();
+static bool loadAndDrawSavedImage();
 
 // --- BLE接続状態 (M7 部分実装: アイドルタイムアウトで強制切断) ---
 // flutter_blue_plus などの一部クライアントが切断時に LL_TERMINATE_IND を
@@ -156,6 +166,8 @@ class MyControlCharacteristicCallbacks : public BLECharacteristicCallbacks {
                     reinterpret_cast<uint16_t *>(imageBuffer),
                     IMAGE_WIDTH, IMAGE_HEIGHT);
                 Serial.println("Image drawn");
+                // U2: フラッシュに保存して次回起動時に再表示できるようにする
+                saveImageToFlash();
                 // M7: 画像表示後の自動切断タイマーを起動 (loop で消費)
                 lastImageDisplayMs = millis();
             } else {
@@ -201,6 +213,74 @@ class MyDataCharacteristicCallbacks : public BLECharacteristicCallbacks {
     }
 };
 
+// --- U2: 起動時に保存済み画像を読み込んで描画する ---
+// 画像が無い / サイズ不一致 / マウント失敗 のいずれかなら false を返す。
+static bool loadAndDrawSavedImage() {
+    if (!littleFsReady) return false;
+    if (!LittleFS.exists(IMAGE_FILE_PATH)) {
+        Serial.println("No saved image on flash");
+        return false;
+    }
+    File f = LittleFS.open(IMAGE_FILE_PATH, "r");
+    if (!f) {
+        Serial.println("Failed to open saved image");
+        return false;
+    }
+    if (f.size() != IMAGE_BUFFER_SIZE) {
+        Serial.printf("Saved image size mismatch: %u (expected %u)\n",
+                      (unsigned)f.size(), (unsigned)IMAGE_BUFFER_SIZE);
+        f.close();
+        return false;
+    }
+    size_t read = f.read(imageBuffer, IMAGE_BUFFER_SIZE);
+    f.close();
+    if (read != IMAGE_BUFFER_SIZE) {
+        Serial.printf("Saved image read incomplete: %u\n", (unsigned)read);
+        return false;
+    }
+    gfx->draw16bitRGBBitmap(0, 0,
+                            reinterpret_cast<uint16_t *>(imageBuffer),
+                            IMAGE_WIDTH, IMAGE_HEIGHT);
+    Serial.println("Saved image loaded and drawn");
+    return true;
+}
+
+// 受信完了時に画像をフラッシュへ保存する。
+static void saveImageToFlash() {
+    if (!littleFsReady) {
+        Serial.println("LittleFS not ready, skip save");
+        return;
+    }
+    File f = LittleFS.open(IMAGE_FILE_PATH, "w");
+    if (!f) {
+        Serial.println("Failed to open image file for write");
+        return;
+    }
+    size_t written = f.write(imageBuffer, IMAGE_BUFFER_SIZE);
+    f.close();
+    if (written == IMAGE_BUFFER_SIZE) {
+        Serial.println("Image saved to flash");
+    } else {
+        Serial.printf("Image save incomplete: %u / %u\n",
+                      (unsigned)written, (unsigned)IMAGE_BUFFER_SIZE);
+    }
+}
+
+// 初期描画: 保存画像があればそれを表示、なければカラーバーのテストパターン。
+static void drawInitialScreen() {
+    if (loadAndDrawSavedImage()) return;
+
+    // フォールバック: 起動時テストパターン (色と向きの確認)
+    gfx->fillScreen(BLACK);
+    gfx->fillRect(0, 0, 160, 50, RED);
+    gfx->fillRect(0, 50, 160, 50, GREEN);
+    gfx->fillRect(0, 100, 160, 60, BLUE);
+    gfx->setCursor(20, 70);
+    gfx->setTextColor(WHITE);
+    gfx->setTextSize(3);
+    gfx->println("TEST");
+}
+
 void setup() {
     Serial.begin(115200);
 
@@ -215,24 +295,12 @@ void setup() {
         Serial.println("gfx->begin() failed!");
     }
 
-    // --- 色と向きの確認用テストパターン ---
-    
-    // 1. 全体を黒でリセット
-    gfx->fillScreen(BLACK);
+    // U2: LittleFS をマウント (失敗したら自動フォーマット)
+    littleFsReady = LittleFS.begin(true);
+    Serial.printf("LittleFS: %s\n", littleFsReady ? "mounted" : "FAILED to mount");
 
-    // 2. 赤・緑・青の四角を描く（色が正しいか確認）
-    // 上段：赤
-    gfx->fillRect(0, 0, 160, 50, RED);
-    // 中段：緑
-    gfx->fillRect(0, 50, 160, 50, GREEN);
-    // 下段：青
-    gfx->fillRect(0, 100, 160, 60, BLUE);
-
-    // 3. 文字を真ん中に書く
-    gfx->setCursor(20, 70); // 位置調整
-    gfx->setTextColor(WHITE);
-    gfx->setTextSize(3);    // 文字を大きく
-    gfx->println("TEST");
+    // 起動画面: 保存画像があれば表示、なければテストパターン
+    drawInitialScreen();
 
     // --- BLE初期化 ---
     BLEDevice::init("DigitalPinBadge");
